@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sibulan DRRM Inventory</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Sibulan DRRM Inventory Tracking</h1>
+  <span id="who" hidden><span id="email"></span> <button id="logout">Sign out</button></span>
+</header>
+
+<main id="login">
+  <h2>Sign in</h2>
+  <form id="loginform">
+    <label>Email<input name="email" type="email" required autocomplete="username"></label>
+    <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+    <button>Sign in</button>
+  </form>
+  <p><button type="button" id="forgot" style="border:none;background:none;color:#12365c;text-decoration:underline;padding:0;cursor:pointer">Forgot password?</button></p>
+  <p id="loginerr" class="bad"></p>
+</main>
+
+<main id="app" hidden>
+  <div id="notice" class="notice"></div>
+  <nav id="nav"></nav>
+  <div id="filters" class="filters"></div>
+  <div id="view">Loading...</div>
+  <p>
+    <button id="excel">Download Excel</button>
+    <button id="backup">Download backup</button>
+    <label>Restore backup<input type="file" id="restore" accept=".json"></label>
+  </p>
+</main>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,sendPasswordResetEmail,signOut} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getFirestore,initializeFirestore,persistentLocalCache,persistentMultipleTabManager,
+  doc,collection,onSnapshot,setDoc,getDoc,deleteDoc,writeBatch} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+/* ===== Your firebaseConfig ===== */
+const firebaseConfig={
+  apiKey:"AIzaSyC1vMQbVuCh1xMen-0y1tEb3-nVCfJkyTQ",
+  authDomain:"inventory-app-efc95.firebaseapp.com",
+  projectId:"inventory-app-efc95",
+  storageBucket:"inventory-app-efc95.firebasestorage.app",
+  messagingSenderId:"417694592934",
+  appId:"1:417694592934:web:54f9c360f28c5605e62967"
+};
+/* =============================== */
+
+const app=initializeApp(firebaseConfig), auth=getAuth(app);
+let fs;
+try{
+  // Keeps a copy in the browser so reloading only downloads what changed (saves free-plan reads)
+  fs=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
+}catch(e){fs=getFirestore(app)}
+
+const OLD=doc(fs,"inventory","main");          // old single-document storage (read once to migrate)
+const META=doc(fs,"meta","settings");          // categories + migration flag
+const COL={items:collection(fs,"items"),releases:collection(fs,"releases")};
+
+const LOW=5;
+const DEFAULT_CATS=["Office Supplies","Office Equipment","Rescue Equipment","Training Materials"];
+const UNITS=["pcs","unit","set","box","pack","roll","cm","m","kg","L"];
+const TABS=["Dashboard","Inventory","Released","Daily Report","Weekly Report","Monthly Report"];
+let db={items:[],releases:[],cats:[]}, tab="Dashboard", edit=null;
+
+const clean=o=>JSON.parse(JSON.stringify(o));
+function fail(e){alert("Could not save: "+e.message+"\nDownload a backup now.")}
+const saveDoc=(k,obj)=>setDoc(doc(fs,k,obj.id),clean(obj)).catch(fail);
+const removeDoc=(k,id)=>deleteDoc(doc(fs,k,id)).catch(fail);
+const saveCats=()=>setDoc(META,{cats:db.cats},{merge:true}).catch(fail);
+async function commit(ops){          // ops: [[docRef, data|null]] — null means delete
+  for(let i=0;i<ops.length;i+=400){
+    const b=writeBatch(fs);
+    ops.slice(i,i+400).forEach(([ref,data])=>data===null?b.delete(ref):b.set(ref,data));
+    await b.commit();
+  }
+}
+function convert(list){list.forEach(i=>{if(Number(i.per)>1)i.unit="pcs";delete i.per});return list}
+
+const cats=()=>[...DEFAULT_CATS,...(db.cats||[])];
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const iso=d=>new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
+const sum=a=>a.reduce((t,x)=>t+x.qty,0);
+const weekStart=s=>{const d=new Date(s+"T00:00");d.setDate(d.getDate()-(d.getDay()+6)%7);return iso(d)};
+const item=id=>db.items.find(i=>i.id===id);
+const left=i=>i.qty-sum(db.releases.filter(r=>r.itemId===i.id));
+const table=(head,rows)=>`<div class="wrap"><table><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")||`<tr><td colspan="${head.length}">No records yet.</td></tr>`}</table></div>`;
+const expiry=i=>{if(!i.exp)return "";const t=iso(new Date()),s=new Date();s.setDate(s.getDate()+30);return i.exp<t?"expired":i.exp<=iso(s)?"soon":""};
+const statusText=i=>expiry(i)==="expired"?"Expired":left(i)<=0?"Unavailable":expiry(i)==="soon"?"Expiring soon":left(i)<=LOW?"Available (low)":"Available";
+const status=i=>expiry(i)==="expired"?'<span class="bad">Expired</span>':expiry(i)!=="soon"||left(i)<=0?statusText(i):'<span class="warn">Expiring soon</span>';
+const fmt=(i,n)=>`${n} ${i?.unit||"pcs"}`;
+const actions=id=>`<button data-edit="${id}">Edit</button> <button data-del="${id}">Delete</button>`;
+const field=(label,name,type,val,extra="")=>`<label>${label}<input name="${name}" type="${type}" value="${esc(val)}" required ${extra}></label>`;
+const select=(label,name,opts,val)=>`<label>${label}<select name="${name}" required>${opts.map(([v,t])=>`<option value="${esc(v)}" ${v===val?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`;
+const newId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+
+let filt={q:"",cat:"",month:"",year:""};
+function drawFilters(){
+  const now=String(new Date().getFullYear());
+  if(tab==="Dashboard"){
+    const years=[...new Set([now,...[...db.items,...db.releases].map(x=>x.date.slice(0,4))])].sort().reverse();
+    $("filters").innerHTML=`<label>Year<select data-f="year">${years.map(y=>`<option ${y===(filt.year||now)?"selected":""}>${y}</option>`).join("")}</select></label>`;
+    return;
+  }
+  $("filters").innerHTML=`<label>Search<input data-f="q" value="${esc(filt.q)}"></label><label>Category<select data-f="cat"><option value="">All</option>${cats().map(c=>`<option ${c===filt.cat?"selected":""}>${esc(c)}</option>`).join("")}</select></label><label>Month<input type="month" data-f="month" value="${filt.month}"></label><button data-clear="1">Clear</button>`;
+}
+function applyFilters(){
+  if(tab==="Dashboard")return;
+  const col=tab==="Inventory"?4:tab==="Released"?2:0;
+  $("view").querySelectorAll("table tr").forEach(tr=>{
+    const c=[...tr.cells].map(x=>x.textContent);
+    if(tr.querySelector("th")||c.length<2)return;
+    tr.hidden=!(c.join(" ").toLowerCase().includes(filt.q.toLowerCase())&&(!filt.cat||c.includes(filt.cat))&&(!filt.month||c[col].includes(filt.month)));
+  });
+}
+document.addEventListener("input",ev=>{
+  const f=ev.target.dataset.f;
+  if(!f)return;
+  filt[f]=ev.target.value;
+  if(f==="year")render();else applyFilters();
+});
+
+function dashboard(){
+  const today=iso(new Date()), month=today.slice(0,7), year=filt.year||today.slice(0,4);
+  const cards=[["Total items",db.items.length],
+    ["Releases this week",db.releases.filter(r=>weekStart(r.date)===weekStart(today)).length],
+    ["Releases this month",db.releases.filter(r=>r.date.startsWith(month)).length],
+    ["Low stock",db.items.filter(i=>left(i)>0&&left(i)<=LOW).length],
+    ["Out of stock",db.items.filter(i=>left(i)<=0).length],
+    ["Expired",db.items.filter(i=>left(i)>0&&expiry(i)==="expired").length],
+    ["Expiring in 30 days",db.items.filter(i=>left(i)>0&&expiry(i)==="soon").length]];
+  return `<div class="cards">${cards.map(([l,v])=>`<div>${l}<b>${v}</b></div>`).join("")}</div>
+  <h2>Inventory by category</h2>${table(["Category","Item records","Available units"],cats().map(c=>{const a=db.items.filter(i=>i.cat===c);return[esc(c),a.length,a.reduce((t,i)=>t+left(i),0)]}))}
+  <h2>Monthly stock movement, ${year}</h2>${table(["Month","Stock-in qty","Stock-out qty"],"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ").map((m,n)=>{const p=year+"-"+String(n+1).padStart(2,"0");return[m,sum(db.items.filter(i=>i.date.startsWith(p))),sum(db.releases.filter(r=>r.date.startsWith(p)))]}))}`;
+}
+
+function inventory(){
+  const e=item(edit)||{name:"",qty:"",date:iso(new Date()),cat:DEFAULT_CATS[0]};
+  const unit=e.unit||"pcs";
+  return `<p><button id="addcat">Add category</button></p><form>${field("Item","name","text",e.name)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Date acquired","date","date",e.date)}${select("Category","cat",cats().map(c=>[c,c]),e.cat)}${select("Unit","unit",UNITS.map(u=>[u,u]),unit)}<label>Remarks<input name="size" value="${esc(e.size)}"></label><label>Expiration date (optional)<input name="exp" type="date" value="${esc(e.exp)}"></label><button>${edit?"Save changes":"Add item"}</button></form>
+  ${table(["Item","Remarks","Quantity","Date acquired","Expiration","Category","Remaining","Status",""],db.items.map(i=>[esc(i.name),esc(i.size)||"-",fmt(i,i.qty),i.date,i.exp||"-",esc(i.cat),fmt(i,left(i)),status(i),actions(i.id)]))}`;
+}
+
+function released(){
+  const e=db.releases.find(r=>r.id===edit)||{itemId:"",qty:"",date:iso(new Date()),notes:""};
+  const form=db.items.length?`<form>${select("Item","itemId",db.items.map(i=>[i.id,`${i.name}${i.size?" "+i.size:""}, ${i.date} (${fmt(i,left(i))} left)`]),e.itemId)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Released date","date","date",e.date)}<label>Notes<input name="notes" value="${esc(e.notes)}"></label><button>${edit?"Save changes":"Record release"}</button></form>`:"<p>Add an item in Inventory first.</p>";
+  return form+table(["Item released","Quantity","Released date","Category","Notes",""],db.releases.map(r=>[esc(item(r.itemId)?.name),fmt(item(r.itemId),r.qty),r.date,esc(item(r.itemId)?.cat),esc(r.notes),actions(r.id)]));
+}
+
+function report(){
+  const key=tab[0]==="D"?d=>d:tab[0]==="W"?weekStart:d=>d.slice(0,7);
+  const periods=[...new Set([...db.items,...db.releases].map(x=>key(x.date)))].sort().reverse();
+  const rows=periods.flatMap(p=>cats().map(c=>{
+    const items=db.items.filter(i=>i.cat===c&&key(i.date)<=p);
+    const out=db.releases.filter(r=>item(r.itemId)?.cat===c&&key(r.date)<=p);
+    return items.length?[tab[0]==="W"?"Week of "+p:p,esc(c),sum(items.filter(i=>key(i.date)===p)),sum(items)-sum(out)]:null;
+  }).filter(Boolean));
+  return table([tab[0]==="D"?"Date":"Period","Category","Stock acquired","Remaining stock"],rows);
+}
+
+function notice(){
+  let last=null;try{last=localStorage.getItem("sibulanLastBackup")}catch(e){}
+  const n=db.items.length+db.releases.length, days=last?Math.floor((Date.now()-Number(last))/864e5):null;
+  $("notice").innerHTML=n&&(days===null||days>=7)?`Backup reminder: ${days===null?"you have not downloaded a backup yet":"your last backup was "+days+" days ago"}. Click "Download backup" below to protect your records.`:"";
+}
+function render(){
+  $("nav").innerHTML=TABS.map(t=>`<button class="${t===tab?"on":""}" data-tab="${t}">${t}</button>`).join("");
+  $("view").innerHTML=tab==="Dashboard"?dashboard():tab==="Inventory"?inventory():tab==="Released"?released():report();
+  drawFilters();applyFilters();notice();
+}
+
+document.addEventListener("click",ev=>{
+  const d=ev.target.dataset;
+  if(ev.target.id==="addcat"){
+    const box=document.createElement("p");
+    box.innerHTML='<input id="newcat" placeholder="New category name"> <button id="savecat">Save category</button>';
+    ev.target.parentNode.replaceWith(box);
+    $("newcat").focus();
+  }
+  if(ev.target.id==="savecat"){
+    const n=$("newcat").value.trim();
+    if(!n)return alert("Type a category name.");
+    if(cats().some(c=>c.toLowerCase()===n.toLowerCase()))return alert("That category already exists.");
+    (db.cats=db.cats||[]).push(n);saveCats();render();
+  }
+  if(d.clear){filt.q=filt.cat=filt.month="";render()}
+  if(d.tab){filt={q:"",cat:"",month:"",year:""};tab=d.tab;edit=null;render()}
+  if(d.edit){edit=d.edit;render()}
+  if(d.del){
+    if(tab==="Inventory"&&db.releases.some(r=>r.itemId===d.del))return alert("This item has releases. Delete those first.");
+    if(!confirm("Delete this record?"))return;
+    const k=tab==="Inventory"?"items":"releases";
+    db[k]=db[k].filter(x=>x.id!==d.del);edit=null;removeDoc(k,d.del);render();
+  }
+});
+
+document.addEventListener("submit",ev=>{
+  if(ev.target.id==="loginform")return;
+  ev.preventDefault();
+  const v=Object.fromEntries(new FormData(ev.target));
+  const k=tab==="Inventory"?"items":"releases";
+  const old=db[k].find(x=>x.id===edit);
+  v.qty=Number(v.qty);
+  if(k==="releases"){
+    const i=item(v.itemId), available=left(i)+(old&&old.itemId===v.itemId?old.qty:0);
+    if(v.qty>available)return alert("Only "+fmt(i,available)+" available.");
+    if(v.date<i.date)return alert("Release date is before the date acquired.");
+    if(i.exp&&v.date>i.exp&&!confirm("This item is expired on the release date. Record it anyway?"))return;
+  }else if(old){
+    const used=old.qty-left(old);
+    if(v.qty<used)return alert("Quantity cannot be less than the "+fmt(old,used)+" already released.");
+    if(db.releases.some(r=>r.itemId===old.id&&r.date<v.date))return alert("Date acquired is after a release date.");
+  }
+  let rec;
+  if(old){Object.assign(old,v);rec=old}else{rec={id:newId(),...v};db[k].push(rec)}
+  edit=null;saveDoc(k,rec);render();
+});
+
+$("backup").onclick=()=>{
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({items:db.items,releases:db.releases,cats:db.cats})],{type:"application/json"}));
+  a.download="sibulan-backup-"+iso(new Date())+".json";a.click();
+  try{localStorage.setItem("sibulanLastBackup",String(Date.now()))}catch(e){}
+  notice();
+};
+$("restore").onchange=async ev=>{
+  try{
+    const d=JSON.parse(await ev.target.files[0].text());
+    if(!Array.isArray(d.items)||!Array.isArray(d.releases))throw 0;
+    if(confirm("Replace all current records with this backup?")){
+      d.items=convert(d.items);
+      const ops=[
+        ...db.items.map(x=>[doc(fs,"items",x.id),null]),
+        ...db.releases.map(x=>[doc(fs,"releases",x.id),null]),
+        ...d.items.map(x=>[doc(fs,"items",x.id),clean(x)]),
+        ...d.releases.map(x=>[doc(fs,"releases",x.id),clean(x)])
+      ];
+      // a delete followed by a set of the same document in one batch keeps the set
+      await commit(ops);
+      await setDoc(META,{cats:d.cats||[]},{merge:true});
+      edit=null;alert("Backup restored.");
+    }
+  }catch(e){alert("That is not a valid backup file, or it could not be saved.")}
+  ev.target.value="";
+};
+
+/* ---- Excel export (formulas are live: edit the sheet and the totals update) ---- */
+/*BUILD_START*/
+function buildWorkbook(ExcelJS,data,catList,today){
+  const wb=new ExcelJS.Workbook();
+  const S=wb.addWorksheet("Summary"), I=wb.addWorksheet("Inventory"), R=wb.addWorksheet("Releases");
+  const dt=s=>s?new Date(s+"T00:00:00Z"):null;
+  const head=(ws,cols)=>{
+    ws.columns=cols.map(([h,w])=>({header:h,width:w}));
+    const r=ws.getRow(1);r.font={bold:true,color:{argb:"FFFFFFFF"}};
+    r.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FF12365C"}};
+    ws.views=[{state:"frozen",ySplit:1}];
+  };
+  const SPARE=100;
+  const relFor=id=>data.releases.filter(r=>r.itemId===id);
+  const leftOf=i=>i.qty-relFor(i.id).reduce((t,r)=>t+r.qty,0);
+  const t=today, soon=new Date(t+"T00:00:00Z");soon.setUTCDate(soon.getUTCDate()+30);const soonS=soon.toISOString().slice(0,10);
+  const stat=i=>{const l=leftOf(i);
+    if(i.exp&&i.exp<t)return "Expired"; if(l<=0)return "Unavailable";
+    if(i.exp&&i.exp<=soonS)return "Expiring soon"; return l<=5?"Available (low)":"Available"};
+
+  /* Inventory */
+  head(I,[["ID",12],["Item",30],["Remarks",22],["Unit",8],["Quantity",10],["Date acquired",14],["Expiration",14],["Category",22],["Released",10],["Remaining",11],["Status",16]]);
+  const nI=data.items.length;
+  for(let n=0;n<nI+SPARE;n++){
+    const r=n+2, i=data.items[n];
+    const row=I.getRow(r);
+    if(i){row.getCell(1).value=i.id;row.getCell(2).value=i.name;row.getCell(3).value=i.size||"";row.getCell(4).value=i.unit||"pcs";
+      row.getCell(5).value=i.qty;row.getCell(6).value=dt(i.date);row.getCell(7).value=dt(i.exp);row.getCell(8).value=i.cat}
+    const rel=i?relFor(i.id).reduce((s,x)=>s+x.qty,0):"";
+    row.getCell(9).value={formula:`IF($A${r}="","",SUMIFS(Releases!$C:$C,Releases!$A:$A,$A${r}))`,result:i?rel:""};
+    row.getCell(10).value={formula:`IF($A${r}="","",E${r}-I${r})`,result:i?leftOf(i):""};
+    row.getCell(11).value={formula:`IF($A${r}="","",IF(AND(G${r}<>"",G${r}<TODAY()),"Expired",IF(J${r}<=0,"Unavailable",IF(AND(G${r}<>"",G${r}<=TODAY()+30),"Expiring soon",IF(J${r}<=Summary!$B$3,"Available (low)","Available")))))`,result:i?stat(i):""};
+    row.getCell(6).numFmt="yyyy-mm-dd";row.getCell(7).numFmt="yyyy-mm-dd";
+  }
+
+  /* Releases */
+  head(R,[["Item ID",12],["Item",30],["Quantity",10],["Released date",14],["Category",22],["Notes",30]]);
+  const nR=data.releases.length;
+  for(let n=0;n<nR+SPARE;n++){
+    const r=n+2, x=data.releases[n], it=x&&data.items.find(i=>i.id===x.itemId);
+    const row=R.getRow(r);
+    if(x){row.getCell(1).value=x.itemId;row.getCell(3).value=x.qty;row.getCell(4).value=dt(x.date);row.getCell(6).value=x.notes||""}
+    row.getCell(2).value={formula:`IF($A${r}="","",IFERROR(INDEX(Inventory!$B:$B,MATCH($A${r},Inventory!$A:$A,0)),""))`,result:it?it.name:""};
+    row.getCell(5).value={formula:`IF($A${r}="","",IFERROR(INDEX(Inventory!$H:$H,MATCH($A${r},Inventory!$A:$A,0)),""))`,result:it?it.cat:""};
+    row.getCell(4).numFmt="yyyy-mm-dd";
+  }
+
+  /* Summary */
+  S.getColumn(1).width=30;S.getColumn(2).width=16;S.getColumn(3).width=16;
+  S.getCell("A1").value="Sibulan DRRM Inventory Summary";S.getCell("A1").font={bold:true,size:14};
+  S.getCell("A2").value="Yellow cells are inputs. Everything else recalculates.";
+  S.getCell("A3").value="Low-stock level (units)";S.getCell("B3").value=5;
+  S.getCell("A4").value="Year for monthly table";S.getCell("B4").value=Number(t.slice(0,4));
+  ["B3","B4"].forEach(a=>S.getCell(a).fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}});
+  const mo=`DATE(YEAR(TODAY()),MONTH(TODAY()),1)`;
+  const cards=[
+    ["Total items",`COUNTA(Inventory!A:A)-1`],
+    ["Releases this week",`COUNTIFS(Releases!D:D,">="&(TODAY()-WEEKDAY(TODAY(),2)+1),Releases!D:D,"<="&(TODAY()-WEEKDAY(TODAY(),2)+7))`],
+    ["Releases this month",`COUNTIFS(Releases!D:D,">="&${mo},Releases!D:D,"<"&DATE(YEAR(TODAY()),MONTH(TODAY())+1,1))`],
+    ["Low stock",`COUNTIFS(Inventory!J:J,">0",Inventory!J:J,"<="&B3)`],
+    ["Out of stock",`COUNTIFS(Inventory!J:J,"<=0")`],
+    ["Expired (still in stock)",`COUNTIFS(Inventory!K:K,"Expired",Inventory!J:J,">0")`],
+    ["Expiring in 30 days",`COUNTIFS(Inventory!K:K,"Expiring soon")`]];
+  cards.forEach(([l,f],n)=>{S.getCell(6+n,1).value=l;S.getCell(6+n,2).value={formula:f}});
+  let r0=15;
+  ["Category","Item records","Available units"].forEach((h,n)=>{const c=S.getCell(r0,n+1);c.value=h;c.font={bold:true}});
+  catList.forEach((c,n)=>{const r=r0+1+n;S.getCell(r,1).value=c;
+    S.getCell(r,2).value={formula:`COUNTIFS(Inventory!$H:$H,$A${r})`};
+    S.getCell(r,3).value={formula:`SUMIFS(Inventory!$J:$J,Inventory!$H:$H,$A${r})`}});
+  r0=r0+catList.length+3;
+  ["Month","Stock-in qty","Stock-out qty"].forEach((h,n)=>{const c=S.getCell(r0,n+1);c.value=h;c.font={bold:true}});
+  "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ").forEach((m,n)=>{
+    const r=r0+1+n, k=n+1;
+    S.getCell(r,1).value=m;
+    S.getCell(r,2).value={formula:`SUMIFS(Inventory!$E:$E,Inventory!$F:$F,">="&DATE($B$4,${k},1),Inventory!$F:$F,"<"&DATE($B$4,${k}+1,1))`};
+    S.getCell(r,3).value={formula:`SUMIFS(Releases!$C:$C,Releases!$D:$D,">="&DATE($B$4,${k},1),Releases!$D:$D,"<"&DATE($B$4,${k}+1,1))`};
+  });
+  wb.calcProperties={fullCalcOnLoad:true};
+  return wb;
+}
+/*BUILD_END*/
+const loadScript=src=>new Promise((ok,no)=>{const s=document.createElement("script");s.src=src;s.onload=ok;s.onerror=()=>no(new Error("Could not load the Excel library. Check your internet connection."));document.head.appendChild(s)});
+$("excel").onclick=async()=>{
+  const btn=$("excel");btn.disabled=true;btn.textContent="Preparing...";
+  try{
+    if(!window.ExcelJS)await loadScript("https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js");
+    const wb=buildWorkbook(window.ExcelJS,db,cats(),iso(new Date()));
+    const buf=await wb.xlsx.writeBuffer();
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(new Blob([buf],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+    a.download="sibulan-inventory-"+iso(new Date())+".xlsx";a.click();
+  }catch(e){alert("Could not create the Excel file: "+e.message)}
+  btn.disabled=false;btn.textContent="Download Excel";
+};
+
+/* ---- One-time move from the old single-document storage ---- */
+async function migrate(){
+  const m=await getDoc(META);
+  if(m.exists()&&m.data().migrated)return;
+  const old=await getDoc(OLD), d=old.exists()?old.data():{};
+  const items=convert(d.items||[]), rels=d.releases||[];
+  await commit([...items.map(x=>[doc(fs,"items",x.id),clean(x)]),...rels.map(x=>[doc(fs,"releases",x.id),clean(x)])]);
+  await setDoc(META,{cats:d.cats||[],migrated:true},{merge:true});
+}
+
+/* ---- Login and live sync ---- */
+$("loginform").addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  const f=new FormData(ev.target);
+  say("");
+  try{await signInWithEmailAndPassword(auth,String(f.get("email")).trim(),String(f.get("password")))}
+  catch(e){
+    say(["auth/invalid-credential","auth/wrong-password","auth/user-not-found"].includes(e.code)?"Wrong email or password.":"Could not sign in ("+e.code+").");
+  }
+});
+function say(text,ok){const e=$("loginerr");e.textContent=text;e.style.color=ok?"#1b7f3b":""}
+$("forgot").onclick=async()=>{
+  const email=String(new FormData($("loginform")).get("email")||"").trim();
+  if(!email)return say("Type your email in the box above first, then click Forgot password.");
+  try{
+    await sendPasswordResetEmail(auth,email);
+    say("If that email is registered, a password reset link has been sent. Check your inbox and Spam folder.",true);
+  }catch(e){
+    say(e.code==="auth/invalid-email"?"That email address is not valid.":"Could not send the reset email ("+e.code+"). Try again later.");
+  }
+};
+$("logout").onclick=()=>signOut(auth);
+
+let unsubs=[];
+onAuthStateChanged(auth,async user=>{
+  unsubs.forEach(u=>u());unsubs=[];
+  $("login").hidden=!!user;
+  $("app").hidden=!user;
+  $("who").hidden=!user;
+  if(!user){db={items:[],releases:[],cats:[]};return}
+  $("email").textContent=user.email;
+  try{await migrate()}catch(e){$("view").textContent="Could not move old data: "+e.message}
+  const ready={items:false,releases:false,meta:false};
+  const show=()=>{
+    if(!(ready.items&&ready.releases&&ready.meta))return;
+    // Don't wipe a form someone is typing in; the data is already updated
+    if(!document.activeElement?.closest("form,#filters"))render();
+  };
+  const err=e=>{$("view").textContent="Cannot load data: "+e.message};
+  ["items","releases"].forEach(k=>unsubs.push(onSnapshot(COL[k],snap=>{
+    db[k]=snap.docs.map(x=>x.data());
+    if(k==="items")convert(db.items);
+    ready[k]=true;show();
+  },err)));
+  unsubs.push(onSnapshot(META,snap=>{db.cats=(snap.exists()&&snap.data().cats)||[];ready.meta=true;show()},err));
+});
+</script>
+</body>
+</html>

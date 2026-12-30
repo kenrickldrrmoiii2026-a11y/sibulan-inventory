@@ -39,7 +39,7 @@
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,sendPasswordResetEmail,signOut} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {getFirestore,initializeFirestore,persistentLocalCache,persistentMultipleTabManager,
-  doc,collection,onSnapshot,setDoc,getDoc,deleteDoc,writeBatch} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  doc,collection,onSnapshot,setDoc,getDoc,deleteDoc,writeBatch,runTransaction} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 /* ===== Your firebaseConfig ===== */
 const firebaseConfig={
@@ -62,6 +62,7 @@ try{
 const OLD=doc(fs,"inventory","main");          // old single-document storage (read once to migrate)
 const META=doc(fs,"meta","settings");          // categories + migration flag
 const COL={items:collection(fs,"items"),releases:collection(fs,"releases")};
+const CNT=doc(fs,"meta","counter");            // last 5-digit property ID handed out
 
 const LOW=5;
 const DEFAULT_CATS=["Office Supplies","Office Equipment","Rescue Equipment","Training Materials"];
@@ -100,6 +101,23 @@ const actions=id=>`<button data-edit="${id}">Edit</button> <button data-del="${i
 const field=(label,name,type,val,extra="")=>`<label>${label}<input name="${name}" type="${type}" value="${esc(val)}" required ${extra}></label>`;
 const select=(label,name,opts,val)=>`<label>${label}<select name="${name}" required>${opts.map(([v,t])=>`<option value="${esc(v)}" ${v===val?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`;
 const newId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+const typeOf=i=>i&&i.type==="Non-consumable"?"Non-consumable":"Consumable";
+const pidOf=i=>typeOf(i)==="Non-consumable"&&i.pid?i.pid:"";
+const label=i=>i?(pidOf(i)?"["+pidOf(i)+"] ":"")+i.name:"";
+let busy=false;
+// Hands out the next unused 5-digit ID. Runs as a database transaction, so two people
+// saving at the same moment can never receive the same number, and numbers are never reused.
+async function nextPid(){
+  const n=await runTransaction(fs,async tx=>{
+    const s=await tx.get(CNT);
+    let next=(s.exists()?s.data().last:0)+1;
+    while(db.items.some(i=>i.pid===String(next).padStart(5,"0")))next++;
+    if(next>99999)throw new Error("All 99,999 IDs have been used.");
+    tx.set(CNT,{last:next});
+    return next;
+  });
+  return String(n).padStart(5,"0");
+}
 
 let filt={q:"",cat:"",month:"",year:""};
 function drawFilters(){
@@ -113,7 +131,7 @@ function drawFilters(){
 }
 function applyFilters(){
   if(tab==="Dashboard")return;
-  const col=tab==="Inventory"?4:tab==="Released"?2:0;
+  const col=tab==="Inventory"?5:tab==="Released"?2:0;
   $("view").querySelectorAll("table tr").forEach(tr=>{
     const c=[...tr.cells].map(x=>x.textContent);
     if(tr.querySelector("th")||c.length<2)return;
@@ -144,14 +162,14 @@ function dashboard(){
 function inventory(){
   const e=item(edit)||{name:"",qty:"",date:iso(new Date()),cat:DEFAULT_CATS[0]};
   const unit=e.unit||"pcs";
-  return `<p><button id="addcat">Add category</button></p><form>${field("Item","name","text",e.name)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Date acquired","date","date",e.date)}${select("Category","cat",cats().map(c=>[c,c]),e.cat)}${select("Unit","unit",UNITS.map(u=>[u,u]),unit)}<label>Remarks<input name="size" value="${esc(e.size)}"></label><label>Expiration date (optional)<input name="exp" type="date" value="${esc(e.exp)}"></label><button>${edit?"Save changes":"Add item"}</button></form>
-  ${table(["Item","Remarks","Quantity","Date acquired","Expiration","Category","Remaining","Status",""],db.items.map(i=>[esc(i.name),esc(i.size)||"-",fmt(i,i.qty),i.date,i.exp||"-",esc(i.cat),fmt(i,left(i)),status(i),actions(i.id)]))}`;
+  return `<p><button id="addcat">Add category</button></p><form>${field("Item","name","text",e.name)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Date acquired","date","date",e.date)}${select("Category","cat",cats().map(c=>[c,c]),e.cat)}${select("Unit","unit",UNITS.map(u=>[u,u]),unit)}${select("Type","type",[["Consumable","Consumable"],["Non-consumable","Non-consumable (gets a 5-digit ID)"]],typeOf(e))}${e.pid?`<label>Property ID<input value="${esc(e.pid)}" disabled></label>`:""}<label>Remarks<input name="size" value="${esc(e.size)}"></label><label>Expiration date (optional)<input name="exp" type="date" value="${esc(e.exp)}"></label><button>${edit?"Save changes":"Add item"}</button></form>
+  ${table(["Item","Property ID","Remarks","Quantity","Date acquired","Expiration","Category","Remaining","Status",""],db.items.map(i=>[esc(i.name),pidOf(i)||"-",esc(i.size)||"-",fmt(i,i.qty),i.date,i.exp||"-",esc(i.cat),fmt(i,left(i)),status(i),actions(i.id)]))}`;
 }
 
 function released(){
   const e=db.releases.find(r=>r.id===edit)||{itemId:"",qty:"",date:iso(new Date()),notes:""};
-  const form=db.items.length?`<form>${select("Item","itemId",db.items.map(i=>[i.id,`${i.name}${i.size?" "+i.size:""}, ${i.date} (${fmt(i,left(i))} left)`]),e.itemId)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Released date","date","date",e.date)}<label>Notes<input name="notes" value="${esc(e.notes)}"></label><button>${edit?"Save changes":"Record release"}</button></form>`:"<p>Add an item in Inventory first.</p>";
-  return form+table(["Item released","Quantity","Released date","Category","Notes",""],db.releases.map(r=>[esc(item(r.itemId)?.name),fmt(item(r.itemId),r.qty),r.date,esc(item(r.itemId)?.cat),esc(r.notes),actions(r.id)]));
+  const form=db.items.length?`<form>${select("Item","itemId",db.items.map(i=>[i.id,`${pidOf(i)?"["+pidOf(i)+"] ":""}${i.name}${i.size?" "+i.size:""}, ${i.date} (${fmt(i,left(i))} left)`]),e.itemId)}${field("Quantity","qty","number",e.qty,'min="1" step="1"')}${field("Released date","date","date",e.date)}<label>Notes<input name="notes" value="${esc(e.notes)}"></label><button>${edit?"Save changes":"Record release"}</button></form>`:"<p>Add an item in Inventory first.</p>";
+  return form+table(["Item released","Quantity","Released date","Category","Notes",""],db.releases.map(r=>[esc(label(item(r.itemId))),fmt(item(r.itemId),r.qty),r.date,esc(item(r.itemId)?.cat),esc(r.notes),actions(r.id)]));
 }
 
 function report(){
@@ -201,12 +219,13 @@ document.addEventListener("click",ev=>{
   }
 });
 
-document.addEventListener("submit",ev=>{
+document.addEventListener("submit",async ev=>{
   if(ev.target.id==="loginform")return;
   ev.preventDefault();
   const v=Object.fromEntries(new FormData(ev.target));
   const k=tab==="Inventory"?"items":"releases";
-  const old=db[k].find(x=>x.id===edit);
+  const editId=edit;
+  let old=db[k].find(x=>x.id===editId);
   v.qty=Number(v.qty);
   if(k==="releases"){
     const i=item(v.itemId), available=left(i)+(old&&old.itemId===v.itemId?old.qty:0);
@@ -217,6 +236,14 @@ document.addEventListener("submit",ev=>{
     const used=old.qty-left(old);
     if(v.qty<used)return alert("Quantity cannot be less than the "+fmt(old,used)+" already released.");
     if(db.releases.some(r=>r.itemId===old.id&&r.date<v.date))return alert("Date acquired is after a release date.");
+  }
+  if(k==="items"&&v.type==="Non-consumable"&&!(old&&old.pid)){
+    if(busy)return;
+    busy=true;
+    try{v.pid=await nextPid()}
+    catch(e){busy=false;return alert("Could not create the ID: "+e.message+"\nCheck your internet connection and try again.")}
+    busy=false;
+    old=db[k].find(x=>x.id===editId);   // the list may have refreshed while waiting
   }
   let rec;
   if(old){Object.assign(old,v);rec=old}else{rec={id:newId(),...v};db[k].push(rec)}
@@ -245,6 +272,9 @@ $("restore").onchange=async ev=>{
       // a delete followed by a set of the same document in one batch keeps the set
       await commit(ops);
       await setDoc(META,{cats:d.cats||[]},{merge:true});
+      // keep the ID counter ahead of every ID in the backup so numbers are never handed out twice
+      const top=Math.max(0,...d.items.map(x=>Number(x.pid)||0));
+      if(top)await runTransaction(fs,async tx=>{const s=await tx.get(CNT);if(top>(s.exists()?s.data().last:0))tx.set(CNT,{last:top})});
       edit=null;alert("Backup restored.");
     }
   }catch(e){alert("That is not a valid backup file, or it could not be saved.")}
@@ -272,13 +302,15 @@ function buildWorkbook(ExcelJS,data,catList,today){
     if(i.exp&&i.exp<=soonS)return "Expiring soon"; return l<=5?"Available (low)":"Available"};
 
   /* Inventory */
-  head(I,[["ID",12],["Item",30],["Remarks",22],["Unit",8],["Quantity",10],["Date acquired",14],["Expiration",14],["Category",22],["Released",10],["Remaining",11],["Status",16]]);
+  head(I,[["Record key",12],["Item",30],["Remarks",22],["Unit",8],["Quantity",10],["Date acquired",14],["Expiration",14],["Category",22],["Released",10],["Remaining",11],["Status",16],["Type",15],["Property ID",13]]);
   const nI=data.items.length;
   for(let n=0;n<nI+SPARE;n++){
     const r=n+2, i=data.items[n];
     const row=I.getRow(r);
     if(i){row.getCell(1).value=i.id;row.getCell(2).value=i.name;row.getCell(3).value=i.size||"";row.getCell(4).value=i.unit||"pcs";
-      row.getCell(5).value=i.qty;row.getCell(6).value=dt(i.date);row.getCell(7).value=dt(i.exp);row.getCell(8).value=i.cat}
+      row.getCell(5).value=i.qty;row.getCell(6).value=dt(i.date);row.getCell(7).value=dt(i.exp);row.getCell(8).value=i.cat;
+      row.getCell(12).value=i.type==="Non-consumable"?"Non-consumable":"Consumable";
+      row.getCell(13).value=i.type==="Non-consumable"?(i.pid||""):""}
     const rel=i?relFor(i.id).reduce((s,x)=>s+x.qty,0):"";
     row.getCell(9).value={formula:`IF($A${r}="","",SUMIFS(Releases!$C:$C,Releases!$A:$A,$A${r}))`,result:i?rel:""};
     row.getCell(10).value={formula:`IF($A${r}="","",E${r}-I${r})`,result:i?leftOf(i):""};
